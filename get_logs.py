@@ -3,11 +3,14 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "tqdm",
+#     "opencv-python",
+#     "numpy",
 #     "pywin32; sys_platform == 'win32'",
 #     "pyffmpeg",
 # ]
 # ///
 import argparse
+import math
 import os
 import queue
 import shlex
@@ -23,6 +26,8 @@ try:
 except ImportError:
     pythoncom = None
     win32com = None
+import cv2
+import numpy as np
 from pyffmpeg import FFmpeg
 from tqdm import tqdm
 
@@ -385,34 +390,252 @@ def extract_frames(path, tmp):
     return frames, times
 
 
+def encode_frames(frames, times, output_path, ffmpeg_bin, swap_channels):
+    """Encode per-frame JPEG files into an MP4, keeping the COM-derived
+    per-frame durations.  With swap_channels set, the encoder exchanges R
+    and B, which undoes the channel reversal of the raw camera MJPEG.
+    process_video passes True as well: its decode/write round trip through
+    OpenCV preserves the reversal, so the re-encoded frames need the same
+    swap.
+    """
+    concat = os.path.join(os.path.dirname(frames[0]), 'concat.txt')
+    with open(concat, 'w') as out:
+        out.write('ffconcat version 1.0\n')
+        for idx, path in enumerate(frames):
+            path = path.replace('\\', '/')
+            out.write(f"file '{path}'\n")
+            if idx < len(times) - 1:
+                d = (times[idx + 1] - times[idx]) / 1000
+            elif len(times) > 1:
+                d = (times[-1] - times[-2]) / 1000
+            else:
+                d = 0.033333
+            if d <= 0:
+                d = 0.033333
+            out.write(f'duration {d:.6f}\n')
+        path = frames[-1].replace('\\', '/')
+        out.write(f"file '{path}'\n")
+        out.write('duration 0.016666\n')
+    filters = ['fps=30']
+    if swap_channels:
+        filters.append('colorchannelmixer=0:0:1:0:0:1:0:0:1:0:0')
+    subprocess.run([
+        ffmpeg_bin, '-y', '-f', 'concat', '-safe', '0', '-i', concat,
+        '-vf', ','.join(filters),
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '23',
+        '-pix_fmt', 'yuv420p',
+        '-g', '30', '-keyint_min', '30', '-sc_threshold', '0',
+        output_path,
+    ], check=True)
+
+
 def mjpeg_to_mp4(input_path, output_path):
     ffmpeg_bin = FFmpeg().get_ffmpeg_bin()
     with tempfile.TemporaryDirectory() as tmp:
         frames, times = extract_frames(input_path, tmp)
-        concat = os.path.join(tmp, 'concat.txt')
-        with open(concat, 'w') as out:
-            out.write('ffconcat version 1.0\n')
-            for idx, path in enumerate(frames):
-                path = path.replace('\\', '/')
-                out.write(f"file '{path}'\n")
-                if idx < len(times) - 1:
-                    d = (times[idx + 1] - times[idx]) / 1000
-                else:
-                    d = (times[-1] - times[-2]) / 1000
-                if d <= 0:
-                    d = 0.033333
-                out.write(f'duration {d:.6f}\n')
-            path = frames[-1].replace('\\', '/')
-            out.write(f"file '{path}'\n")
-            out.write('duration 0.016666\n')
-        subprocess.run([
-            ffmpeg_bin, '-y', '-f', 'concat', '-safe', '0', '-i', concat,
-            '-vf', 'fps=30,colorchannelmixer=0:0:1:0:0:1:0:0:1:0:0',
-            '-c:v', 'libx264', '-preset', 'medium', '-crf', '23',
-            '-pix_fmt', 'yuv420p',
-            '-g', '30', '-keyint_min', '30', '-sc_threshold', '0',
-            output_path,
-        ], check=True)
+        # The raw camera MJPEG stores R and B reversed; the swap in
+        # encode_frames restores the colors.
+        encode_frames(frames, times, output_path, ffmpeg_bin, True)
+
+
+# Camera calibrations for --process, as OpenCV pinhole + distortion
+# parameters.  'c270' is the FTC SDK 12.0.0 builtin entry for the Logitech
+# C270 (USB pid 0x0825, the robot's camera), which is what the RobotCore
+# runtime uses; the same values are recorded in the team's
+# TeamCode/src/main/res/xml/teamwebcamcalibrations.xml.  The SDK XML stores
+# distortionCoefficients as [r0,r1,t0,t1,r2,r3,r4,r5] =
+# OpenCV (k1,k2,p1,p2,k3,k4,k5,k6).  --process output is a viewing aid
+# only, never for measurement.
+CALIBRATIONS = {
+    'c270': {
+        'size': (640, 480),
+        'focal': (822.317, 822.317),
+        'principal': (319.495, 242.502),
+        'distortion': (-0.0449369, 1.17277, 0.0, 0.0, -3.63244),
+    },
+}
+
+
+def moving_average(traj, half):
+    """Centered moving average along axis 0.  Near the ends the window
+    shrinks to the available samples instead of dragging them to zero.
+    """
+    csum = np.vstack([np.zeros((1, 2)), np.cumsum(traj, axis=0)])
+    out = np.empty_like(traj)
+    for i in range(len(traj)):
+        lo = max(0, i - half)
+        hi = min(len(traj), i + half + 1)
+        out[i] = (csum[hi] - csum[lo]) / (hi - lo)
+    return out
+
+
+def estimate_shifts(frames, first, width, height):
+    """Per-frame camera translation from whole-frame phase correlation.
+
+    phaseCorrelate returns the content displacement between the frames
+    (verified on synthetic images).  An estimate is trusted only when both
+    frames carry real content (the camera emits flat frames while
+    initializing) and the correlation response is sane, and it is dropped
+    when it disagrees with its neighbors: a poisoned estimate would smear
+    through the smoothing and blow up the canvas.  A rejected pair freezes
+    the trajectory instead of advancing it.
+    """
+    shifts = np.zeros((len(frames), 2))
+    if len(frames) <= 1:
+        return shifts
+    window = cv2.createHanningWindow((width, height), cv2.CV_32F)
+    flat = np.zeros(len(frames), bool)
+    resp = np.zeros(len(frames))
+    prev = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    flat[0] = prev.std() < 2.0
+    for idx in range(1, len(frames)):
+        cur = cv2.imread(frames[idx], cv2.IMREAD_GRAYSCALE)
+        if cur is not None and cur.shape == (height, width):
+            cur = cur.astype(np.float32)
+            flat[idx] = cur.std() < 2.0
+            shifts[idx], resp[idx] = cv2.phaseCorrelate(prev, cur, window)[:2]
+            prev = cur
+        if idx % 500 == 0:
+            note(f'  motion: frame {idx}/{len(frames)}')
+    good = np.zeros(len(frames), bool)
+    good[1:] = ((resp[1:] >= 0.1) & ~flat[:-1] & ~flat[1:])
+    for idx in np.flatnonzero(good):
+        lo = max(0, idx - 5)
+        hi = min(len(frames), idx + 6)
+        if np.abs(shifts[idx] - np.median(shifts[lo:hi], axis=0)).max() > 25.0:
+            good[idx] = False
+    shifts[~good] = 0.0
+    return shifts
+
+
+def process_video(input_path, output_path, cal_name, smooth_seconds,
+                  fixed_size=False):
+    """Write output_path: the input video rectified with the camera
+    calibration, with frame-to-frame camera shake suppressed.  Viewing aid
+    only, never for measurement.
+
+    Each frame is moved by the difference between the cumulated camera
+    motion and its low-passed version, which removes high-frequency shake
+    while preserving slow (deliberate) movements.  The canvas is grown so
+    that every source pixel of every frame stays inside the picture
+    (multiple of 16 for H.264); area with no source data is black.
+
+    With fixed_size set, the output is instead cropped back to the original
+    frame size, centered on the grown canvas; content pushed out of the
+    crop by the shake correction is lost.
+    """
+    ffmpeg_bin = FFmpeg().get_ffmpeg_bin()
+    with tempfile.TemporaryDirectory() as tmp:
+        frames, times = extract_frames(input_path, tmp)
+        if not frames:
+            print(f'no frames in {input_path}; nothing to process')
+            return
+        first = cv2.imread(frames[0])
+        if first is None:
+            print(f'error: cannot decode the first frame of {input_path}; '
+                  'skipping')
+            return
+        if len(frames) == 1:
+            print(f'only one frame in {input_path}; rectifying without '
+                  'stabilization')
+        height, width = first.shape[:2]
+        cal = CALIBRATIONS[cal_name]
+        cal_w, cal_h = cal['size']
+        scale_x, scale_y = width / cal_w, height / cal_h
+        if abs(scale_x - scale_y) > 0.01:
+            print(f'warning: {os.path.basename(input_path)} is '
+                  f'{width}x{height}, not the {cal_w}x{cal_h} the '
+                  f'{cal_name} calibration was made at; the aspect differs '
+                  'so the distortion model is approximate')
+        focal = (cal['focal'][0] * scale_x, cal['focal'][1] * scale_y)
+        principal = (cal['principal'][0] * scale_x,
+                     cal['principal'][1] * scale_y)
+        K = np.array([[focal[0], 0, principal[0]],
+                      [0, focal[1], principal[1]],
+                      [0, 0, 1]])
+        dist = np.array(cal['distortion'], np.float64)
+        shifts = estimate_shifts(frames, first, width, height)
+        # Shake is the part of the camera trajectory that departs from a
+        # moving average of it; keep only that part, so slow (deliberate)
+        # movements are preserved.
+        deltas = np.diff(times)
+        deltas = deltas[deltas > 0]
+        fps = 1000.0 / np.median(deltas) if len(deltas) else 30.0
+        fps = min(max(fps, 5.0), 60.0)
+        half = max(1, int(round(smooth_seconds * fps / 2)))
+        traj = np.cumsum(shifts, axis=0)
+        correction = moving_average(traj, half) - traj
+
+        # Canvas: the rectified extent of every input pixel (the undistorted
+        # positions of the input border) grown by the union of the per-frame
+        # corrections, so no source pixel ever leaves the picture; rounded
+        # up to a multiple of 16 for H.264.
+        step = 8
+        xs = np.arange(0, width, step)
+        ys = np.arange(0, height, step)
+        border = np.array([(int(x), int(y)) for x in xs for y in (0, height - 1)] +
+                          [(int(x), int(y)) for y in ys for x in (0, width - 1)],
+                          np.float32).reshape(-1, 1, 2)
+        rect = cv2.undistortPoints(border, K, dist, P=K).reshape(-1, 2)
+        left = int(math.floor(rect[:, 0].min() + correction[:, 0].min()))
+        top = int(math.floor(rect[:, 1].min() + correction[:, 1].min()))
+        right = int(math.ceil(rect[:, 0].max() + correction[:, 0].max()))
+        bottom = int(math.ceil(rect[:, 1].max() + correction[:, 1].max()))
+        span_w = right - left + 1
+        span_h = bottom - top + 1
+        canvas_w = span_w + -span_w % 16
+        canvas_h = span_h + -span_h % 16
+        # Center the content union within the 16-rounded canvas instead of
+        # padding only to the right and bottom.
+        left -= (canvas_w - span_w) // 2
+        top -= (canvas_h - span_h) // 2
+        if fixed_size:
+            # Crop back to the original frame size, centered on the grown
+            # canvas; edges that lose content this way stay lost.
+            fixed_w = width + -width % 16
+            fixed_h = height + -height % 16
+            left += (canvas_w - fixed_w) // 2
+            top += (canvas_h - fixed_h) // 2
+            canvas_w, canvas_h = fixed_w, fixed_h
+        # Pass 2: one remap per frame does the undistortion, the shake
+        # correction and the canvas placement in a single resample.  The
+        # principal point of the output matrix places the rectified content
+        # at its corrected position inside the canvas.
+        processed = []
+        jpg_params = [int(cv2.IMWRITE_JPEG_QUALITY), 95]
+        total = len(frames)
+        for idx, path in enumerate(frames):
+            img = cv2.imread(path)
+            if img is None or img.shape != first.shape:
+                if not processed:
+                    print(f'error: cannot decode frame {idx} of {input_path};'
+                          ' skipping')
+                    return
+                shutil.copyfile(processed[-1],
+                                os.path.join(tmp, f'p{idx:08d}.jpg'))
+            else:
+                Kc = K.copy()
+                Kc[0, 2] = principal[0] + correction[idx, 0] - left
+                Kc[1, 2] = principal[1] + correction[idx, 1] - top
+                map1, map2 = cv2.initUndistortRectifyMap(
+                    K, dist, None, Kc, (canvas_w, canvas_h), cv2.CV_32FC1)
+                out = cv2.remap(img, map1, map2, cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                dest = os.path.join(tmp, f'p{idx:08d}.jpg')
+                cv2.imwrite(dest, out, jpg_params)
+                processed.append(dest)
+            if idx % 500 == 0:
+                note(f'  render: frame {idx}/{total}')
+        # The raw MJPEG stores R and B reversed, and the OpenCV decode/write
+        # round trip preserves that reversal, so the re-encoded processed
+        # frames need the same channel swap as the plain conversion.
+        encode_frames(processed, times, output_path, ffmpeg_bin, True)
+        amp = np.abs(correction)
+        note('')
+        size_note = ' (fixed-size crop)' if fixed_size else ''
+        print(f'  {total} frames, canvas {canvas_w}x{canvas_h}{size_note}, '
+              f'correction p95 {np.percentile(amp, 95):.2f} px, '
+              f'max {amp.max():.2f} px')
 
 
 def mtp_folder(shell, path, label):
@@ -551,6 +774,27 @@ def com_read_configs(args):
         pythoncom.CoUninitialize()
 
 
+def run_process(args):
+    """Run the --process step over the videos in the destination folder."""
+    if args.cal not in CALIBRATIONS:
+        print('error: unknown camera ' + repr(args.cal) +
+              '; known calibrations: ' + ', '.join(sorted(CALIBRATIONS)))
+        return
+    video_dir = os.path.join(args.dest, 'videos')
+    if not os.path.isdir(video_dir):
+        print(f'error: no videos folder in {args.dest}')
+        return
+    for filename in sorted(os.listdir(video_dir)):
+        if filename.endswith(('.mjpeg', '.avi')):
+            input_path = os.path.join(video_dir, filename)
+            output_path = os.path.join(
+                video_dir, os.path.splitext(filename)[0] + '_processed.mp4')
+            if not os.path.exists(output_path):
+                print(f'Processing {filename}...')
+                process_video(input_path, output_path, args.cal,
+                              args.smooth, args.fixed_size)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -572,6 +816,25 @@ def main():
     parser.add_argument(
         '--convert', '-c', action='store_true',
         help='Convert pulled videos.')
+    parser.add_argument(
+        '--process', '-p', action='store_true',
+        help='Process pulled videos for viewing: rectify with the camera '
+        'calibration and suppress frame-to-frame shake.  Writes '
+        '<name>_processed.mp4 next to each video.  Playback aid only.')
+    parser.add_argument(
+        '--cal', default='c270',
+        help='Camera calibration for --process.  Default "c270" (the FTC '
+        'SDK builtin Logitech C270 entry).')
+    parser.add_argument(
+        '--smooth', type=float, default=0.75,
+        help='Trajectory smoothing window for --process, in seconds.  '
+        'Motion slower than this window is kept; only shake is removed.  '
+        'Default 0.75.')
+    parser.add_argument(
+        '--fixed-size', action='store_true',
+        help='With --process: crop the output back to the original frame '
+        'size, centered on the processed canvas; content pushed out of the '
+        'crop is lost.  Default off: the canvas grows to keep every pixel.')
     parser.add_argument(
         '--noread', action='store_true',
         help='Skip reading from the robot.')
@@ -605,6 +868,8 @@ def main():
                 if not os.path.exists(output_path):
                     print(f'Converting {filename} to MP4...')
                     mjpeg_to_mp4(input_path, output_path)
+    if args.process:
+        run_process(args)
 
 
 if __name__ == '__main__':
