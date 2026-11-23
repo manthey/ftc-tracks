@@ -469,7 +469,47 @@ def moving_average(traj, half):
     return out
 
 
-def process_video(input_path, output_path, cal_name, smooth_seconds):
+def estimate_shifts(frames, first, width, height):
+    """Per-frame camera translation from whole-frame phase correlation.
+
+    phaseCorrelate returns the content displacement between the frames
+    (verified on synthetic images).  An estimate is trusted only when both
+    frames carry real content (the camera emits flat frames while
+    initializing) and the correlation response is sane, and it is dropped
+    when it disagrees with its neighbors: a poisoned estimate would smear
+    through the smoothing and blow up the canvas.  A rejected pair freezes
+    the trajectory instead of advancing it.
+    """
+    shifts = np.zeros((len(frames), 2))
+    if len(frames) <= 1:
+        return shifts
+    window = cv2.createHanningWindow((width, height), cv2.CV_32F)
+    flat = np.zeros(len(frames), bool)
+    resp = np.zeros(len(frames))
+    prev = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    flat[0] = prev.std() < 2.0
+    for idx in range(1, len(frames)):
+        cur = cv2.imread(frames[idx], cv2.IMREAD_GRAYSCALE)
+        if cur is not None and cur.shape == (height, width):
+            cur = cur.astype(np.float32)
+            flat[idx] = cur.std() < 2.0
+            shifts[idx], resp[idx] = cv2.phaseCorrelate(prev, cur, window)[:2]
+            prev = cur
+        if idx % 500 == 0:
+            note(f'  motion: frame {idx}/{len(frames)}')
+    good = np.zeros(len(frames), bool)
+    good[1:] = ((resp[1:] >= 0.1) & ~flat[:-1] & ~flat[1:])
+    for idx in np.flatnonzero(good):
+        lo = max(0, idx - 5)
+        hi = min(len(frames), idx + 6)
+        if np.abs(shifts[idx] - np.median(shifts[lo:hi], axis=0)).max() > 25.0:
+            good[idx] = False
+    shifts[~good] = 0.0
+    return shifts
+
+
+def process_video(input_path, output_path, cal_name, smooth_seconds,
+                  fixed_size=False):
     """Write output_path: the input video rectified with the camera
     calibration, with frame-to-frame camera shake suppressed.  Viewing aid
     only, never for measurement.
@@ -479,6 +519,10 @@ def process_video(input_path, output_path, cal_name, smooth_seconds):
     while preserving slow (deliberate) movements.  The canvas is grown so
     that every source pixel of every frame stays inside the picture
     (multiple of 16 for H.264); area with no source data is black.
+
+    With fixed_size set, the output is instead cropped back to the original
+    frame size, centered on the grown canvas; content pushed out of the
+    crop by the shake correction is lost.
     """
     ffmpeg_bin = FFmpeg().get_ffmpeg_bin()
     with tempfile.TemporaryDirectory() as tmp:
@@ -510,40 +554,7 @@ def process_video(input_path, output_path, cal_name, smooth_seconds):
                       [0, focal[1], principal[1]],
                       [0, 0, 1]])
         dist = np.array(cal['distortion'], np.float64)
-        # Pass 1: per-frame camera translation from whole-frame phase
-        # correlation.  phaseCorrelate returns the content displacement
-        # between the frames (verified on synthetic images).  An estimate is
-        # trusted only when both frames carry real content (the camera
-        # emits flat frames while initializing) and the correlation response
-        # is sane, and it is dropped when it disagrees with its neighbours:
-        # a poisoned estimate would smear through the smoothing and blow up
-        # the canvas.  A rejected pair freezes the trajectory instead of
-        # advancing it.
-        shifts = np.zeros((len(frames), 2))
-        if len(frames) > 1:
-            window = cv2.createHanningWindow((width, height), cv2.CV_32F)
-            flat = np.zeros(len(frames), bool)
-            resp = np.zeros(len(frames))
-            prev = cv2.cvtColor(first, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            flat[0] = prev.std() < 2.0
-            for idx in range(1, len(frames)):
-                cur = cv2.imread(frames[idx], cv2.IMREAD_GRAYSCALE)
-                if cur is not None and cur.shape == (height, width):
-                    cur = cur.astype(np.float32)
-                    flat[idx] = cur.std() < 2.0
-                    shifts[idx], resp[idx] = cv2.phaseCorrelate(
-                        prev, cur, window)[:2]
-                    prev = cur
-                if idx % 500 == 0:
-                    note(f'  motion: frame {idx}/{len(frames)}')
-            good = np.zeros(len(frames), bool)
-            good[1:] = ((resp[1:] >= 0.1) & ~flat[:-1] & ~flat[1:])
-            for idx in np.flatnonzero(good):
-                lo = max(0, idx - 5)
-                hi = min(len(frames), idx + 6)
-                if np.abs(shifts[idx] - np.median(shifts[lo:hi], axis=0)).max() > 25.0:
-                    good[idx] = False
-            shifts[~good] = 0.0
+        shifts = estimate_shifts(frames, first, width, height)
         # Shake is the part of the camera trajectory that departs from a
         # moving average of it; keep only that part, so slow (deliberate)
         # movements are preserved.
@@ -578,7 +589,14 @@ def process_video(input_path, output_path, cal_name, smooth_seconds):
         # padding only to the right and bottom.
         left -= (canvas_w - span_w) // 2
         top -= (canvas_h - span_h) // 2
-
+        if fixed_size:
+            # Crop back to the original frame size, centered on the grown
+            # canvas; edges that lose content this way stay lost.
+            fixed_w = width + -width % 16
+            fixed_h = height + -height % 16
+            left += (canvas_w - fixed_w) // 2
+            top += (canvas_h - fixed_h) // 2
+            canvas_w, canvas_h = fixed_w, fixed_h
         # Pass 2: one remap per frame does the undistortion, the shake
         # correction and the canvas placement in a single resample.  The
         # principal point of the output matrix places the rectified content
@@ -614,8 +632,10 @@ def process_video(input_path, output_path, cal_name, smooth_seconds):
         encode_frames(processed, times, output_path, ffmpeg_bin, True)
         amp = np.abs(correction)
         note('')
-        print(f'  {total} frames, canvas {canvas_w}x{canvas_h}, correction '
-              f'p95 {np.percentile(amp, 95):.2f} px, max {amp.max():.2f} px')
+        size_note = ' (fixed-size crop)' if fixed_size else ''
+        print(f'  {total} frames, canvas {canvas_w}x{canvas_h}{size_note}, '
+              f'correction p95 {np.percentile(amp, 95):.2f} px, '
+              f'max {amp.max():.2f} px')
 
 
 def mtp_folder(shell, path, label):
@@ -754,6 +774,27 @@ def com_read_configs(args):
         pythoncom.CoUninitialize()
 
 
+def run_process(args):
+    """Run the --process step over the videos in the destination folder."""
+    if args.cal not in CALIBRATIONS:
+        print('error: unknown camera ' + repr(args.cal) +
+              '; known calibrations: ' + ', '.join(sorted(CALIBRATIONS)))
+        return
+    video_dir = os.path.join(args.dest, 'videos')
+    if not os.path.isdir(video_dir):
+        print(f'error: no videos folder in {args.dest}')
+        return
+    for filename in sorted(os.listdir(video_dir)):
+        if filename.endswith(('.mjpeg', '.avi')):
+            input_path = os.path.join(video_dir, filename)
+            output_path = os.path.join(
+                video_dir, os.path.splitext(filename)[0] + '_processed.mp4')
+            if not os.path.exists(output_path):
+                print(f'Processing {filename}...')
+                process_video(input_path, output_path, args.cal,
+                              args.smooth, args.fixed_size)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -790,6 +831,11 @@ def main():
         'Motion slower than this window is kept; only shake is removed.  '
         'Default 0.75.')
     parser.add_argument(
+        '--fixed-size', action='store_true',
+        help='With --process: crop the output back to the original frame '
+        'size, centered on the processed canvas; content pushed out of the '
+        'crop is lost.  Default off: the canvas grows to keep every pixel.')
+    parser.add_argument(
         '--noread', action='store_true',
         help='Skip reading from the robot.')
     args = parser.parse_args()
@@ -823,24 +869,7 @@ def main():
                     print(f'Converting {filename} to MP4...')
                     mjpeg_to_mp4(input_path, output_path)
     if args.process:
-        if args.cal not in CALIBRATIONS:
-            print('error: unknown camera ' + repr(args.cal) +
-                  '; known calibrations: ' + ', '.join(sorted(CALIBRATIONS)))
-            return
-        video_dir = os.path.join(args.dest, 'videos')
-        if not os.path.isdir(video_dir):
-            print(f'error: no videos folder in {args.dest}')
-            return
-        for filename in sorted(os.listdir(video_dir)):
-            if filename.endswith(('.mjpeg', '.avi')):
-                input_path = os.path.join(video_dir, filename)
-                output_path = os.path.join(
-                    video_dir,
-                    os.path.splitext(filename)[0] + '_processed.mp4')
-                if not os.path.exists(output_path):
-                    print(f'Processing {filename}...')
-                    process_video(input_path, output_path, args.cal,
-                                  args.smooth)
+        run_process(args)
 
 
 if __name__ == '__main__':
