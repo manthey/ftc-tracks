@@ -22,6 +22,7 @@ let Logs = {};
 const MapSettings = {
   field: ['biobuzz.png', 72, 72, 72, 72],
   robots: [
+    ['biobuzzbot.png', 9, 9, 9, 9],
     ['decodebot33dpi.png', 8.25, 8.75, 8.25, 8.75],
     ['decodebot2.png', 8.25, 8.75, 8.25, 8.75],
   ],
