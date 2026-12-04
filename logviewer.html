@@ -18,7 +18,12 @@
   <div class="grid-stack"></div>
   <div class="alwayshidden" id="controlpanel">
     <div class="control-group">
-      <input type="file" id="file" multiple />
+      <button id="chooselogs" title="Add logs (.csv) to the list">Choose Logs</button>
+      <span id="logcount" class="file-count">0 logs</span>
+      <button id="choosevideos" title="Replace the video list. Videos named video_&lt;num&gt;_* show with log_&lt;num&gt;_*; if no selected log matches and only one or two videos are chosen, they show with the selected log.">Choose Videos</button>
+      <span id="videocount" class="file-count">0 videos</span>
+      <input type="file" id="file" class="file-input" multiple accept=".csv" />
+      <input type="file" id="videofile" class="file-input" multiple accept=".mp4,video/mp4" />
       <div class="button-group">
         <button id="addtelemetry" class="addgrid hidden" data-id="telemetry">Telemetry</button>
         <button id="addfield" class="addgrid hidden" data-id="field">Field</button>
@@ -105,7 +110,8 @@
   </div>
   <div class="alwayshidden" id="videopanel">
     <button class="close-btn hidden" data-id="video">X</button>
-    <input type="file" class="video-file-input" accept="video/*" />
+    <div class="video-label"></div>
+    <div class="video-message"></div>
     <div class="video-container"></div>
   </div>
   <div id="graph-modal">

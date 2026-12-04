@@ -19,6 +19,9 @@ const MAX_LEGEND_ENTRIES = 9;
 let Grid;
 let GridEditMode = false;
 let Logs = {};
+/* The chosen video files, sorted by name; replaced on each pick. A video
+ * named video_<num>_<camera>.* is shown with the log named log_<num>_*. */
+let Videos = [];
 const MapSettings = {
   field: ['biobuzz.png', 72, 72, 72, 72],
   robots: [
@@ -53,9 +56,17 @@ const DEFAULT_LAYOUT = [
   { x: 9, y: 8, w: 3, h: 4, id: 'video-2' },
 ];
 
+/* Return the number from a log_<num>_... or video_<num>_... filename, or
+ * undefined if it doesn't have one. */
+function fileNumber(filename) {
+  const match = filename.match(/^(?:log|video)_(\d+)_/);
+  return match ? parseInt(match[1], 10) : undefined;
+}
+
 class LogRecord {
   constructor(rawdata, filename) {
     this.filename = filename;
+    this.num = fileNumber(filename);
     this.displayname = (filename.includes('_') ? filename.split('_').slice(1).join('_') : filename).split('.')[0].replace(/_/g, ' ');
     this.init = {};
     this.ikeys = {};
@@ -314,6 +325,9 @@ function addPanel(id) {
   }
   const el = Grid.addWidget({ w: GRID_COLS, h: 2, id: id, autoPosition: true });
   el.querySelector('.grid-stack-item-content').innerHTML = buildContent(id);
+  if (id.startsWith('video')) {
+    initVideoTile(id);
+  }
   fitGrid(true);
   showAddButtons();
   $('.close-btn', el).toggleClass('hidden', !GridEditMode);
@@ -323,17 +337,15 @@ function addPanel(id) {
 function removePanel(id) {
   const el = document.querySelector(`[gs-id="${id}"]`);
   if (el) {
-    // Clean up video resources
+    // Clean up video resources; the file's object URL belongs to Videos
     if (State.videos && State.videos[id]) {
-      const videoInfo = State.videos[id];
-      if (videoInfo.fileUrl) {
-        URL.revokeObjectURL(videoInfo.fileUrl);
-      }
+      showVideo(State.videos[id], undefined);
       delete State.videos[id];
     }
     Grid.removeWidget(el);
     showAddButtons();
     saveState();
+    assignVideos();
   }
 }
 
@@ -377,13 +389,6 @@ function initGrid() {
     }
   });
   Grid.on('change', saveState);
-  // Initialize video tiles when added to grid
-  Grid.on('added', (el) => {
-    const id = el.gridstackNode.id;
-    if (id.startsWith('video')) {
-      initVideoTile(id);
-    }
-  });
   document.body.addEventListener('click', (e) => {
     if (e.target.id === 'editgrid' || e.target.id === 'lockgrid') {
       toggleEdit(e.target.id === 'editgrid');
@@ -404,7 +409,16 @@ function initGrid() {
   });
   fitGrid();
 
-  document.getElementById('file').onchange = loadFiles;
+  document.getElementById('file').onchange = (evt) => {
+    loadFiles([...evt.target.files]);
+    evt.target.value = '';
+  };
+  document.getElementById('videofile').onchange = (evt) => {
+    setVideoFiles([...evt.target.files]);
+    evt.target.value = '';
+  };
+  document.getElementById('chooselogs').onclick = () => pickFiles('logs', 'file', 'Logs', { 'text/csv': ['.csv'] }, loadFiles);
+  document.getElementById('choosevideos').onclick = () => pickFiles('videos', 'videofile', 'Videos', { 'video/mp4': ['.mp4'] }, setVideoFiles);
   document.getElementById('logs').addEventListener('input', () => {
     updateLogs(true);
   });
@@ -882,6 +896,7 @@ function updateLogs(skipRerender) {
   });
   const items = Object.values(Logs).sort((a, b) => a.displayname.localeCompare(b.displayname));
   State.sortedLogs = items;
+  $('#logcount').text(`${items.length} log${items.length === 1 ? '' : 's'}`);
   if (!skipRerender) {
     sel.innerHTML = items.map((i) => `<option value="${i.filename}"${i.selected ? ' selected' : ''}>${i.displayname} (${i.duration.toFixed(2)}s)</option>`).join('');
     if (items.length && !items.some((i) => i.selected)) {
@@ -900,6 +915,7 @@ function updateLogs(skipRerender) {
   }
   categorizeColumns();
   drawGraph(0);
+  assignVideos();
   // DWM::
   // console.log(State); // DWM::
   updateNow();
@@ -1193,15 +1209,139 @@ function updateRobotImages() {
   State.quads.layer().map().draw();
 }
 
-function loadFiles(evt) {
+/**
+ * Let the user pick files. Where the File System Access API is available
+ * (Chrome, Edge), each kind of file remembers its own directory; otherwise
+ * (Firefox) fall back to the hidden file input.
+ *
+ * @param {string} id The picker id used to remember the directory.
+ * @param {string} inputId The id of the fallback file input.
+ * @param {string} description The file type description.
+ * @param {object} accept The file types for the picker.
+ * @param {function} callback Called with an array of picked files.
+ */
+async function pickFiles(id, inputId, description, accept, callback) {
+  if (!window.showOpenFilePicker || !window.isSecureContext) {
+    document.getElementById(inputId).click();
+    return;
+  }
+  let handles;
+  try {
+    handles = await window.showOpenFilePicker({ id: id, multiple: true, types: [{ description: description, accept: accept }] });
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      console.error(err);
+    }
+    return;
+  }
+  callback(await Promise.all(handles.map((h) => h.getFile())));
+}
+
+/**
+ * Replace the video list with a new set of files. Picking files only keeps
+ * references to them; nothing is read until a tile shows the video.
+ *
+ * @param {File[]} files The chosen video files.
+ */
+function setVideoFiles(files) {
+  Videos.forEach((entry) => URL.revokeObjectURL(entry.url));
+  Videos = files
+    .map((file) => ({
+      name: file.name,
+      url: URL.createObjectURL(file),
+      num: fileNumber(file.name),
+      camera: file.name.replace(/^video_\d+_/, '').replace(/\.[^.]*$/, ''),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  $('#videocount').text(`${Videos.length} video${Videos.length === 1 ? '' : 's'}`);
+  assignVideos();
+  syncVideos(State.time);
+}
+
+/**
+ * Decide which video each video tile shows. A log's videos have the same
+ * number; tiles get the first camera (by name) of each selected log in list
+ * order, then the second camera of each, until the tiles run out. If no selected log has a matching video and only one or
+ * two videos are chosen, they are shown with the first selected log. Each
+ * video's end lines up with the end of the log it is shown with.
+ */
+function assignVideos() {
+  const tileIds = Object.keys(State.videos).sort((a, b) => (parseInt(a.split('-')[1], 10) || 1) - (parseInt(b.split('-')[1], 10) || 1));
+  const selected = (State.sortedLogs || []).filter((log) => log.selected);
+  const perLog = selected.map((log) =>
+    log.num === undefined
+      ? []
+      : Videos.filter((v) => v.num === log.num)
+          .sort((a, b) => a.camera.localeCompare(b.camera))
+          .map((entry) => ({ log: log, entry: entry, label: `${log.displayname} · ${entry.camera}` })),
+  );
+  // the first camera of each log, then the second camera of each log, so
+  // several selected runs are compared from the same camera
+  let pairs = [];
+  for (let rank = 0; perLog.some((list) => list.length > rank); rank += 1) {
+    perLog.forEach((list) => list[rank] && pairs.push(list[rank]));
+  }
+  if (!pairs.length && selected.length && Videos.length && Videos.length <= 2) {
+    pairs = Videos.map((entry) => ({ log: selected[0], entry: entry, label: `${selected[0].displayname} · ${entry.name}` }));
+  }
+  let message;
+  if (!selected.length) {
+    message = 'No log selected';
+  } else if (!Videos.length) {
+    message = 'No videos chosen';
+  } else if (!pairs.length) {
+    message = 'No matching video';
+  } else {
+    message = 'No more videos';
+  }
+  tileIds.forEach((tileId, idx) => {
+    const videoInfo = State.videos[tileId];
+    const pair = pairs[idx];
+    videoInfo.label.textContent = pair ? pair.label : '';
+    videoInfo.message.textContent = pair ? '' : message;
+    videoInfo.alignDuration = pair ? pair.log.duration : undefined;
+    showVideo(videoInfo, pair ? pair.entry : undefined);
+  });
+}
+
+function showVideo(videoInfo, entry) {
+  if (videoInfo.entry === entry) {
+    return;
+  }
+  videoInfo.entry = entry;
+  videoInfo.duration = NaN;
+  const video = videoInfo.element;
+  if (!entry) {
+    video.removeAttribute('src');
+    video.style.display = 'none';
+    video.load();
+    return;
+  }
+  video.style.display = '';
+  video.src = entry.url;
+  video.addEventListener(
+    'loadedmetadata',
+    () => {
+      if (videoInfo.entry === entry) {
+        videoInfo.duration = video.duration;
+        syncVideos(State.time);
+      }
+    },
+    { once: true },
+  );
+  video.load();
+}
+
+/**
+ * Add log files to the list of logs.
+ *
+ * @param {File[]} files The chosen log files.
+ */
+function loadFiles(files) {
   // updateLogs() recategorizes all columns and redraws the graph, which is
   // expensive; only do it once after all the selected files are parsed
   let remaining = 0;
-  for (idx = 0; idx < evt.target.files.length; idx += 1) {
-    const file = evt.target.files[idx];
-    if (!file) {
-      return;
-    }
+  for (const file of files) {
     remaining += 1;
     const reader = new FileReader();
     reader.onload = (evt) => {
@@ -1227,9 +1367,10 @@ function initVideoTile(tileId) {
   if (State.videos[tileId]) {
     return;
   }
-  const fileInput = panelEl.querySelector('.video-file-input');
   const videoContainer = panelEl.querySelector('.video-container');
-  if (!fileInput || !videoContainer) {
+  const label = panelEl.querySelector('.video-label');
+  const message = panelEl.querySelector('.video-message');
+  if (!videoContainer || !label || !message) {
     console.error(`Video tile ${tileId} missing required elements`);
     return;
   }
@@ -1242,58 +1383,35 @@ function initVideoTile(tileId) {
     video.style.objectFit = 'contain';
     videoContainer.appendChild(video);
   }
+  video.style.display = 'none';
   State.videos[tileId] = {
     element: video,
-    fileUrl: null,
+    label: label,
+    message: message,
+    entry: undefined,
     duration: NaN,
     offset: 0,
   };
-  fileInput.addEventListener('change', (e) => handleVideoFileSelect(e, tileId));
-}
-
-function handleVideoFileSelect(event, tileId) {
-  const file = event.target.files[0];
-  if (!file || !State.videos[tileId]) return;
-  const videoInfo = State.videos[tileId];
-  // Revoke old URL if exists
-  if (videoInfo.fileUrl) {
-    URL.revokeObjectURL(videoInfo.fileUrl);
-  }
-  videoInfo.fileUrl = URL.createObjectURL(file);
-  const video = videoInfo.element;
-  video.src = videoInfo.fileUrl;
-
-  // Set up metadata loaded listener to get video duration
-  const onLoadMetadata = () => {
-    videoInfo.duration = video.duration;
-    updateVideoOffset(tileId);
-  };
-  video.addEventListener('loadedmetadata', onLoadMetadata, { once: true });
-
-  // DWM::
-  videoInfo.lastSeekTime = -100;
-  video.load();
+  assignVideos();
 }
 
 function updateVideoOffset(tileId) {
   const videoInfo = State.videos[tileId];
-  if (!videoInfo || !isFinite(videoInfo.duration)) return;
-  const maxDuration = State.maxDuration || 0;
-  videoInfo.offset = videoInfo.duration - maxDuration;
+  if (!videoInfo || !isFinite(videoInfo.duration) || videoInfo.alignDuration === undefined) return;
+  videoInfo.offset = videoInfo.duration - videoInfo.alignDuration;
 }
 
 function syncVideos(currentTime) {
   if (!State.videos || Object.keys(State.videos).length === 0) return;
-  const maxDuration = State.maxDuration || 0;
   Object.entries(State.videos).forEach(([tileId, videoInfo]) => {
     updateVideoOffset(tileId);
   });
   Object.entries(State.videos).forEach(([tileId, videoInfo]) => {
     if (!videoInfo.element) return;
-    if (!videoInfo.fileUrl || !isFinite(videoInfo.duration)) return;
+    if (!videoInfo.entry || !isFinite(videoInfo.duration) || videoInfo.alignDuration === undefined) return;
     const element = videoInfo.element;
     let videoTime = currentTime + videoInfo.offset;
-    if (videoInfo.duration <= maxDuration) {
+    if (videoInfo.duration <= videoInfo.alignDuration) {
       if (videoTime < 0) {
         videoTime = 0;
       }
