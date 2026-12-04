@@ -99,6 +99,15 @@ control-group>input {
   flex-wrap: nowrap;
 }
 
+.file-input {
+  display: none;
+}
+
+.file-count {
+  margin: 0 8px 0 4px;
+  white-space: nowrap;
+}
+
 .button-group {
   margin-left: auto;
   flex-wrap: nowrap;
@@ -308,12 +317,26 @@ control-group>input {
   overflow: hidden;
 }
 
-.video-file-input {
+.video-label {
   position: absolute;
   top: 5px;
   left: 5px;
+  right: 30px;
   z-index: 100;
   padding: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.video-message {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-style: italic;
+  z-index: 50;
 }
 
 video {
