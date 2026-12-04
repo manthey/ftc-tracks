@@ -370,7 +370,7 @@ function initGrid() {
     column: GRID_COLS,
     cellHeight: 100,
     margin: 5,
-    float: true,
+    mode: 'float',
     animate: false,
     disableDrag: !GridEditMode,
     disableResize: !GridEditMode,
@@ -725,7 +725,7 @@ function drawGraph(graphNumber) {
         spikedash: 'solid',
       },
       yaxis: { title: gr.left.join(', ') },
-      yaxis2: { title: gr.right.join(', '), overlaying: 'y', side: 'right', showgrid: false },
+      yaxis2: { title: gr.right.join(', '), overlaying: 'y', side: 'right', showgrid: false, tickmode: 'auto' },
       legend: { orientation: 'h', y: 1, x: 0.5, xanchor: 'center', yanchor: 'bottom' },
     },
     { responsive: true },
@@ -1193,7 +1193,8 @@ function updateRobotImages() {
       });
     }
   });
-  if (qidx === 1) {
+  // there is nothing to hide if no robot image has been added yet
+  if (qidx === 1 && quadData[qidx]) {
     quadData[qidx].ur = quadData[qidx].lr = quadData[qidx].ll = quadData[qidx].ul = { x: -1000, y: -1000 };
     qidx += 1;
   }
