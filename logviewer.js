@@ -39,7 +39,7 @@ const State = {
   continuous: false,
   baseTime: 0, // the scrubber time when the referenceTime references
   referenceTime: Date.now(),
-  graphs: [{ x: 'time', category: undefined, left: ['Flywheel velocity'], right: ['Indexer Position'] }],
+  graphs: [{ x: 'time', category: undefined, left: [' Flywheel Target', 'Flywheel velocity 1', 'Flywheel velocity 2'], right: [' gamepad2 RT'] }],
   videos: {},
 };
 
