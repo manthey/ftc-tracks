@@ -1290,9 +1290,9 @@ function assignVideos() {
   } else if (!Videos.length) {
     message = 'No videos chosen';
   } else if (!pairs.length) {
-    message = 'No chosen video matches the selected logs';
+    message = 'No matching video';
   } else {
-    message = 'No more videos for the selected logs';
+    message = 'No more videos';
   }
   tileIds.forEach((tileId, idx) => {
     const videoInfo = State.videos[tileId];
