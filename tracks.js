@@ -608,7 +608,7 @@ function main() {
   	 * handling.  The others keep things short. */
   	let src = query.paths.replace(/(\s|\+)/g, '').replace(/\./g, '/').replace(/-/g, '+').replace(/_/g, '=');
   	src = new Uint8Array(atob(src).split('').map((c) => c.charCodeAt(0)));
-  	src = pako.inflate(src, {to: 'string', raw: true});
+  	src = pako.inflate(src, {toText: true, raw: true});
       $('#paths').val(src);
     } catch (err) { }
   }

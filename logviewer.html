@@ -5,12 +5,21 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
   <title>RBV Log Viewer</title>
-  <link href="https://cdn.jsdelivr.net/npm/gridstack@12.4.2/dist/gridstack.min.css" rel="stylesheet">
+  <!-- each library is loaded from a local copy first so the viewer works
+       without internet (e.g. served by python -m http.server), falling back
+       to jsdelivr when the local file is missing; download_log_libs.py
+       downloads them -->
+  <link href="gridstack.min.css" rel="stylesheet"
+    onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/gridstack@14.1.1/dist/gridstack.min.css';">
   <link href="logviewer.css" rel="stylesheet">
-  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/geojs@1.20.0/geo.min.js"></script>
-  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/gridstack@12.4.2/dist/gridstack-all.js"></script>
-  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/papaparse@5.5.3/papaparse.min.js"></script>
-  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/plotly.js@3.3.1/dist/plotly.min.js"></script>
+  <script type="text/javascript" src="geo.min.js"></script>
+  <script>window.geo || document.write('<script type="text/javascript" src="https://cdn.jsdelivr.net/npm/geojs@1.22.0/geo.min.js"><\/script>');</script>
+  <script type="text/javascript" src="gridstack-all.js"></script>
+  <script>window.GridStack || document.write('<script type="text/javascript" src="https://cdn.jsdelivr.net/npm/gridstack@14.1.1/dist/gridstack-all.js"><\/script>');</script>
+  <script type="text/javascript" src="papaparse.min.js"></script>
+  <script>window.Papa || document.write('<script type="text/javascript" src="https://cdn.jsdelivr.net/npm/papaparse@5.7.1/papaparse.min.js"><\/script>');</script>
+  <script type="text/javascript" src="plotly.min.js"></script>
+  <script>window.Plotly || document.write('<script type="text/javascript" src="https://cdn.jsdelivr.net/npm/plotly.js@4.3.1/dist/plotly.min.js"><\/script>');</script>
   <script type="text/javascript" src="logviewer.js"></script>
 </head>
 
