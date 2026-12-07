@@ -16,6 +16,15 @@ const CATEGORY_ORDER = {
 };
 const MAX_LEGEND_ENTRIES = 9;
 
+/* Optional ?fieldLimit=<number> URL option. When set, Field position x and y
+ * values whose offset value exceeds +/- fieldLimit are clamped to it as the
+ * log is ingested, tracking the accumulated offset from the raw values and
+ * applying that offset to subsequent entries. */
+const FieldLimit = (() => {
+  const v = parseFloat(new URLSearchParams(window.location.search).get('fieldLimit'));
+  return isFinite(v) && v > 0 ? v : undefined;
+})();
+
 let Grid;
 let GridEditMode = false;
 let Logs = {};
@@ -63,6 +72,19 @@ function fileNumber(filename) {
   return match ? parseInt(match[1], 10) : undefined;
 }
 
+/* Clamp one Field position coordinate against FieldLimit. delta is the
+ * running offset between the raw and displayed values; when the offset value
+ * still exceeds the limit it is clamped and the offset updated so later
+ * entries stay shifted. Returns [displayed, delta]. */
+function clampFieldAxis(value, delta, limit) {
+  let v = value + delta;
+  if (Math.abs(v) > limit) {
+    v = Math.sign(v) * limit;
+    delta = v - value;
+  }
+  return [v, delta];
+}
+
 class LogRecord {
   constructor(rawdata, filename) {
     this.filename = filename;
@@ -79,6 +101,9 @@ class LogRecord {
     let record;
     let t0 = undefined;
     let count = 0;
+    // running Field position offsets from FieldLimit clamping
+    let fieldDx = 0;
+    let fieldDy = 0;
     for (const line of Papa.parse(rawdata).data) {
       if (line.length < 5) {
         continue;
@@ -144,6 +169,12 @@ class LogRecord {
             labels = pairs.map((p) => p[0]);
           }
         }
+      }
+      // clamp Field position (x, y) coordinates against FieldLimit, keeping
+      // the offsets to apply to subsequent entries
+      if (key === 'Field position' && nums && nums.length > 1 && FieldLimit !== undefined) {
+        [nums[0], fieldDx] = clampFieldAxis(nums[0], fieldDx, FieldLimit);
+        [nums[1], fieldDy] = clampFieldAxis(nums[1], fieldDy, FieldLimit);
       }
       if (!nums || nums.length <= 1) {
         keys[key] = keys[key] || Object.keys(keys).length;
