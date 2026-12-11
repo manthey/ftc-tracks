@@ -13,7 +13,7 @@ jobs:
       - name: Add sha to tracks.js
         run: |
           last_commit_sha=$(git rev-parse --short HEAD)
-          sed -i "s/\.\/tracks\.js/\.\/tracks\.js\?_=$last_commit_sha/" index.html
+          sed -i "s/\.\/tracks\.js/\.\/tracks\.js\?_=$last_commit_sha/" tracks.html
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v3
         with:

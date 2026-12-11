@@ -1,16 +1,13 @@
 FTC Tracks
 ----------
 
-Plot autonomous paths on a map.
+Tools for looking at FTC robot logs, hosted at https://manthey.github.io/ftc-tracks
 
-See https://manthey.github.io/ftc-tracks
-
-See https://manthey.github.io/ftc-tracks/logviewer.html
-
-See https://manthey.github.io/ftc-tracks/csvviewer.html
-
-See https://manthey.github.io/ftc-tracks/pidfdemo.html
-
+- [Log Viewer](https://manthey.github.io/ftc-tracks/logviewer.html): plot and inspect telemetry logs and videos copied from the robot.
+- [get_logs.exe](https://github.com/manthey/ftc-tracks/releases/latest): Windows program that copies logs and videos off a Control Hub (instructions below).
+- [CSV Plotter](https://manthey.github.io/ftc-tracks/csvviewer.html): plot columns from any CSV file.
+- [PIDF Simulator](https://manthey.github.io/ftc-tracks/pidfdemo.html): simulate PIDF motor control.
+- [Track Viewer](https://manthey.github.io/ftc-tracks/tracks.html): plot autonomous paths on a field map.
 
 The robot and tracks are from RoBovines, team 6955.  The python script that parses robot paths expects java code in the style of the [Stampede](https://github.com/robovines6955/Stampede) example auto.
 
