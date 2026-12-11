@@ -1,0 +1,64 @@
+---
+# Build get_logs.py into a stand-alone Windows program and publish it as the
+# "latest" release so that it can be downloaded without installing Python.
+name: Build get_logs.exe
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the script's dependencies and PyInstaller
+        shell: bash
+        run: |
+          python - <<'EOF'
+          # Read the dependency list from the PEP 723 header of get_logs.py
+          # so the workflow never duplicates it.
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          src = open('get_logs.py', encoding='utf8').read()
+          match = re.search(
+              r'(?m)^# /// script$\s(?P<content>(^#(| .*)$\s)+)^# ///$', src)
+          content = ''.join(line[2:] if line.startswith('# ') else line[1:]
+                            for line in match.group('content').splitlines(True))
+          deps = tomllib.loads(content)['dependencies']
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install',
+                                 'pyinstaller', *deps])
+          EOF
+      - name: Build the executable
+        # pyffmpeg loads its embedded ffmpeg from a lazily imported submodule,
+        # which PyInstaller only finds when told to collect them all.
+        run: |
+          pyinstaller --onefile --console --name get_logs --collect-submodules pyffmpeg get_logs.py
+          dist\get_logs.exe --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: get_logs
+          path: dist/get_logs.exe
+      - name: Move the "latest" tag to this commit
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          git tag -f latest
+          git push -f origin latest
+      - name: Publish the "latest" release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest get_logs.exe
+          prerelease: true
+          body: |
+            Stand-alone Windows build of get_logs.py from commit ${{ github.sha }}.
+            See the README for how to use it.
+          files: dist/get_logs.exe
