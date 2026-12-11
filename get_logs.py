@@ -10,15 +10,19 @@
 # ]
 # ///
 import argparse
+import html
 import math
 import os
 import queue
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 
 try:
     import pythoncom
@@ -56,14 +60,22 @@ def note(msg):
 def find_adb():
     """Return a usable adb executable, or None if adb is unavailable.
 
-    Prefers the copy bundled with the REV Hardware Client, then whatever is
-    on PATH.  Confirms the executable can start its server before trusting it.
+    Prefers the copy bundled with the REV Hardware Client, then the Android
+    SDK installed by Android Studio (which does not put adb on PATH), then
+    whatever is on PATH.  Confirms the executable can start its server before
+    trusting it.
     """
-    for adb in [
+    candidates = [
         'C:\\Program Files (x86)\\REV Robotics\\REV Hardware Client\\android-tools\\adb.exe',
         'C:\\Program Files\\REV Robotics\\REV Hardware Client\\android-tools\\adb.exe',
-        'adb',
-    ]:
+    ]
+    for root in [os.environ.get('ANDROID_HOME'),
+                 os.environ.get('ANDROID_SDK_ROOT'),
+                 os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Android', 'Sdk')]:
+        if root:
+            candidates.append(os.path.join(root, 'platform-tools', 'adb.exe'))
+    candidates.append('adb')
+    for adb in candidates:
         try:
             if subprocess.run([adb, 'start-server'], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL).returncode == 0:
@@ -139,13 +151,106 @@ def select_control_hub(adb):
     global ADB_SERIAL
     serials = list_devices(adb)
     if len(serials) <= 1:
-        return
+        return True
     ADB_SERIAL = find_control_hub(adb, serials)
     if ADB_SERIAL:
         note(f'using Control Hub {ADB_SERIAL}')
-    else:
-        print('error: multiple devices attached but none could be '
-              f'identified as a Control Hub: {", ".join(serials)}')
+        return True
+    print('error: multiple devices attached but none could be '
+          f'identified as a Control Hub: {", ".join(serials)}')
+    return False
+
+
+def adb_shell_output(adb, *args):
+    """Run an adb shell command and return its stripped stdout ('' on any
+    failure).
+    """
+    try:
+        result = subprocess.run(adb_cmd(adb, 'shell', *args),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    return result.stdout.strip()
+
+
+# Where the FTC Robot Controller app keeps its settings; the robot's network
+# name (the one shown on the Driver Station) is the pref_device_name entry.
+RC_PREFS = ('/data/data/com.qualcomm.ftcrobotcontroller/shared_prefs/'
+            'com.qualcomm.ftcrobotcontroller_preferences.xml')
+
+
+def hub_name(adb):
+    """Return (name, source) for the attached Control Hub, or (None, None).
+
+    The robot controller's network name is preferred.  It is read from the
+    app's preferences file, directly (the Control Hub's adb shell runs as
+    root) or via run-as; failing that, Android's global device name is used,
+    and as a last resort the hub's serial number.
+    """
+    for prefix in ([], ['run-as', 'com.qualcomm.ftcrobotcontroller']):
+        out = adb_shell_output(adb, *prefix, 'cat', RC_PREFS)
+        match = re.search(r'name="pref_device_name"[^>]*>([^<]+)<', out)
+        if match:
+            return html.unescape(match.group(1)).strip(), 'robot controller name'
+    out = adb_shell_output(adb, 'settings', 'get', 'global', 'device_name')
+    if out and out.lower() != 'null':
+        return out, 'android device name'
+    out = adb_shell_output(adb, 'getprop', 'ro.serialno')
+    if out:
+        return out, 'serial number'
+    return None, None
+
+
+def sanitize_name(name):
+    """Reduce a device name to characters that are safe in a folder name."""
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('._') or 'controlhub'
+
+
+def desktop_dir():
+    """Return the user's Desktop folder.
+
+    On Windows the location is read from the registry so a redirected
+    Desktop (OneDrive, roaming profiles) is honored; elsewhere ~/Desktop.
+    """
+    if os.name == 'nt':
+        try:
+            import winreg
+            key_path = (r'Software\Microsoft\Windows\CurrentVersion\Explorer'
+                        r'\User Shell Folders')
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                value, _ = winreg.QueryValueEx(key, 'Desktop')
+            return os.path.expandvars(value)
+        except OSError:
+            pass
+    return os.path.join(os.path.expanduser('~'), 'Desktop')
+
+
+def resolve_dest(dest, adb, source):
+    """Expand the {desktop} and {hub} placeholders in a destination path.
+
+    {desktop} is the user's Desktop folder.  {hub} is the attached hub's
+    name (see hub_name); without adb it falls back to the MTP device name
+    that starts the source path.  Returns None if {hub} cannot be resolved.
+    """
+    if '{hub}' in dest:
+        if adb is not None:
+            name, origin = hub_name(adb)
+            if name is None:
+                print('error: could not read a name or serial number from '
+                      'the Control Hub')
+                return None
+        elif source.startswith(('/', '\\')):
+            print('error: {hub} in the destination needs an attached hub')
+            return None
+        else:
+            name = source.replace('\\', '/').split('/')[0]
+            origin = 'MTP device name'
+        print(f'hub name "{name}" (from {origin})')
+        dest = dest.replace('{hub}', sanitize_name(name))
+    if '{desktop}' in dest:
+        dest = dest.replace('{desktop}', desktop_dir())
+    return dest
 
 
 def mtp_scan():
@@ -795,7 +900,7 @@ def run_process(args):
                               args.smooth, args.fixed_size)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
         '--source', '--src',
@@ -804,8 +909,16 @@ def main():
         'shared storage\\FIRST\\telemetry"',
     )
     parser.add_argument(
-        '--dest', default='C:\\temp\\telemetry',
-        help='Local destination path.  Default is "C:\\temp\\telemetry"')
+        '--dest',
+        help='Local destination path.  Default is "C:\\temp\\telemetry".  '
+        '{desktop} expands to the Desktop folder and {hub} to the name of '
+        'the attached Control Hub.')
+    parser.add_argument(
+        '--desktop', action='store_true',
+        help='Pull logs, videos and configuration into '
+        '{desktop}\\telemetry-{hub} and convert the videos; this is what '
+        'the stand-alone get_logs.exe does when double-clicked.  An '
+        'explicit --dest overrides the folder.')
     parser.add_argument(
         '--video', '-v', action='store_true',
         help='Also pull videos.')
@@ -838,39 +951,125 @@ def main():
     parser.add_argument(
         '--noread', action='store_true',
         help='Skip reading from the robot.')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.desktop:
+        args.video = args.config = args.convert = True
+        if args.dest is None:
+            args.dest = os.path.join('{desktop}', 'telemetry-{hub}')
+    if args.dest is None:
+        args.dest = 'C:\\temp\\telemetry'
     if args.convert and not args.video:
         print('error: --convert requires --video')
-        return
+        return 1
+    errors = False
+    adb = None
     if not args.noread:
-        adb = find_adb()
+        adb, ok = detect_hub()
+        if not ok:
+            return 1
+    args.dest = resolve_dest(args.dest, adb, args.source)
+    if args.dest is None:
+        return 1
+    if not args.noread:
         if adb is not None:
-            select_control_hub(adb)
-            progress = tqdm(total=None, unit='B', unit_scale=True,
-                            unit_divisor=1024, delay=5.0)
-            try:
-                if not adb_read(adb, args, progress):
-                    print('error: adb copy failed')
-                if args.config and not adb_pull_configs(adb, args, progress):
-                    print('error: configuration copy failed')
-            finally:
-                progress.close()
+            errors = not copy_with_adb(adb, args)
         else:
             com_read(args)
             if args.config:
                 com_read_configs(args)
     if args.convert:
-        video_dir = os.path.join(args.dest, 'videos')
-        for filename in sorted(os.listdir(video_dir)):
-            if filename.endswith(('.mjpeg', '.avi')):
-                input_path = os.path.join(video_dir, filename)
-                output_path = os.path.join(video_dir, os.path.splitext(filename)[0] + '.mp4')
-                if not os.path.exists(output_path):
-                    print(f'Converting {filename} to MP4...')
-                    mjpeg_to_mp4(input_path, output_path)
+        run_convert(args)
     if args.process:
         run_process(args)
+    print(f'Done.  Files are in {args.dest}')
+    if args.desktop and not errors and hasattr(os, 'startfile'):
+        # Show the result: open the destination folder in Explorer.
+        os.startfile(args.dest)
+    return 1 if errors else 0
+
+
+def detect_hub():
+    """Locate adb and the attached Control Hub.
+
+    Returns (adb, ok).  adb is None when no adb is available (the MTP
+    fallback is used instead); ok is False when adb is available but no
+    usable hub was found, after printing why.
+    """
+    adb = find_adb()
+    if adb is None:
+        return None, True
+    if not list_devices(adb):
+        print('error: no Control Hub found.  Connect it with a USB cable, '
+              'make sure it is powered on, and run again.')
+        return adb, False
+    return adb, select_control_hub(adb)
+
+
+def copy_with_adb(adb, args):
+    """Copy everything requested from the hub over adb and report whether
+    the hub can be unplugged.  Returns True if every copy succeeded.
+    """
+    progress = tqdm(total=None, unit='B', unit_scale=True,
+                    unit_divisor=1024, delay=5.0)
+    try:
+        ok = adb_read(adb, args, progress)
+        if not ok:
+            print('error: adb copy failed')
+        if args.config and not adb_pull_configs(adb, args, progress):
+            print('error: configuration copy failed')
+            ok = False
+    finally:
+        progress.close()
+    note('')
+    if ok:
+        banner = '#  SAFE TO UNPLUG: all logs and videos copied  #'
+        print('#' * len(banner))
+        print(banner)
+        print('#' * len(banner))
+    else:
+        print('NOT SAFE TO UNPLUG: some files were not copied; '
+              'see the errors above and run again.')
+    return ok
+
+
+def run_convert(args):
+    """Convert each pulled video that has no MP4 yet."""
+    video_dir = os.path.join(args.dest, 'videos')
+    if not os.path.isdir(video_dir):
+        return
+    for filename in sorted(os.listdir(video_dir)):
+        if filename.endswith(('.mjpeg', '.avi')):
+            input_path = os.path.join(video_dir, filename)
+            output_path = os.path.join(video_dir, os.path.splitext(filename)[0] + '.mp4')
+            if not os.path.exists(output_path):
+                print(f'Converting {filename} to MP4...')
+                mjpeg_to_mp4(input_path, output_path)
+
+
+def run():
+    """Entry point.
+
+    The stand-alone executable, when started without arguments (that is,
+    double-clicked), behaves as --desktop and, if anything failed, waits for
+    a key press so the error stays readable before the window closes.
+    """
+    argv = sys.argv[1:]
+    frozen = getattr(sys, 'frozen', False)
+    if frozen and not argv:
+        argv = ['--desktop']
+    try:
+        code = main(argv)
+    except Exception:
+        traceback.print_exc()
+        code = 1
+    if code and frozen and not sys.argv[1:]:
+        print('\nSomething went wrong (see above).  Press Enter to close this window.')
+        try:
+            input()
+        except EOFError:
+            pass
+    sys.exit(code)
 
 
 if __name__ == '__main__':
-    main()
+    run()
